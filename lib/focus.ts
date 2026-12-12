@@ -4,15 +4,21 @@ export type FocusState = "STUDYING" | "AWAY" | "PHONE" | "LOOKING_DOWN" | "LOOKI
 
 export const DEFAULT_CONFIG = {
   // Head pose (degrees, relative to the calibrated neutral pose)
-  pitchDownDeg: 20,
+  pitchDownDeg: 12,
   yawAwayDeg: 30,
   invertPitch: false, // flip if "looking down" shows negative pitch on your camera
+  // Eyes: people look down mostly with their eyes, so eyes + a small head tilt also counts
+  eyeDownMin: 0.5, // avg of eyeLookDownLeft/Right blendshapes
+  eyeDownMinPitchDeg: 4,
   // Phone
-  phoneMinScore: 0.4,
+  objectModel: "lite2" as "lite2" | "lite0", // lite0 for slower machines
+  phoneMinScore: 0.25,
   phoneRule: "inUse" as "inUse" | "any",
   phoneUpperFrac: 0.55, // phone box centre above this fraction of frame height = "held up"
   nearFaceMargin: 0.15, // face box grown by this fraction of the frame when testing "near face"
   objectFps: 4,
+  phoneWindowSec: 2, // smoothing window over object-detection frames
+  phoneSeenRatio: 0.5, // phone must be in more than this share of those frames
   // Grace periods (seconds) a raw state must persist before it becomes the state
   graceAway: 10,
   gracePhone: 5,
@@ -25,35 +31,50 @@ export const DEFAULT_CONFIG = {
 export type Config = typeof DEFAULT_CONFIG;
 
 export type Box = { x: number; y: number; w: number; h: number }; // normalised 0..1
+export type Phone = { box: Box; score: number };
 
 export type Frame = {
   face: boolean;
-  faceBox: Box | null;
   yaw: number; // degrees, already calibrated
   pitch: number; // degrees, positive = down, already calibrated
-  phones: { box: Box; score: number }[];
+  eyeDown: number; // 0..1
+  phoneSeen: boolean; // smoothed: phone visible
+  phoneHeld: boolean; // smoothed: phone visible in the upper frame or near the face
 };
 
 const intersects = (a: Box, b: Box) =>
   a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 
-export function phoneInUse(f: Frame, c: Config): boolean {
-  const phones = f.phones.filter((p) => p.score >= c.phoneMinScore);
-  if (!phones.length) return false;
-  if (c.phoneRule === "any") return true;
-  const pitchDown = f.face && f.pitch >= c.pitchDownDeg;
+// One object-detection frame: is a phone visible, and is one held up / near the face?
+export function phoneSample(phones: Phone[], faceBox: Box | null, c: Config) {
+  const ok = phones.filter((p) => p.score >= c.phoneMinScore);
   const m = c.nearFaceMargin;
-  const zone = f.faceBox && { x: f.faceBox.x - m, y: f.faceBox.y - m, w: f.faceBox.w + 2 * m, h: f.faceBox.h + 2 * m };
-  return (
-    pitchDown ||
-    phones.some((p) => p.box.y + p.box.h / 2 < c.phoneUpperFrac || (zone !== null && intersects(p.box, zone)))
-  );
+  const zone = faceBox && { x: faceBox.x - m, y: faceBox.y - m, w: faceBox.w + 2 * m, h: faceBox.h + 2 * m };
+  return {
+    seen: ok.length > 0,
+    held: ok.some((p) => p.box.y + p.box.h / 2 < c.phoneUpperFrac || (zone !== null && intersects(p.box, zone))),
+  };
 }
+
+export type PhoneSample = { t: number; seen: boolean; held: boolean };
+
+// Share of object-detection frames in the window that saw / held a phone.
+export function phoneRatios(hist: PhoneSample[], now: number, c: Config) {
+  const win = hist.filter((s) => now - s.t <= c.phoneWindowSec * 1000);
+  const n = win.length || 1;
+  return { seen: win.filter((s) => s.seen).length / n, held: win.filter((s) => s.held).length / n };
+}
+
+export const lookingDown = (f: Frame, c: Config) =>
+  f.face && (f.pitch >= c.pitchDownDeg || (f.eyeDown >= c.eyeDownMin && f.pitch >= c.eyeDownMinPitchDeg));
+
+export const phoneInUse = (f: Frame, c: Config) =>
+  c.phoneRule === "any" ? f.phoneSeen : f.phoneHeld || (f.phoneSeen && lookingDown(f, c));
 
 export function rawState(f: Frame, c: Config): FocusState {
   if (phoneInUse(f, c)) return "PHONE"; // first: a held-up phone can hide the face
   if (!f.face) return "AWAY";
-  if (f.pitch >= c.pitchDownDeg) return "LOOKING_DOWN";
+  if (lookingDown(f, c)) return "LOOKING_DOWN";
   if (Math.abs(f.yaw) >= c.yawAwayDeg) return "LOOKING_AWAY";
   return "STUDYING";
 }
